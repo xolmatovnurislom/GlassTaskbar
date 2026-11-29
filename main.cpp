@@ -531,7 +531,14 @@ void ApplyZeroOpacity()
     }
 
     LogRemoteXamlModules(targetPid);
-    MakeTaskbarTransparentFallback();
+    // ESLATMA: avval shu yerda MakeTaskbarTransparentFallback() ham
+    // chaqirilar edi. Lekin u Windows 10'ning eski
+    // SetWindowCompositionAttribute(ACCENT_ENABLE_TRANSPARENTGRADIENT)
+    // API'siga tayanadi, va Windows 11'da bu butun taskbar ustiga
+    // tekis accent rangini bosib, XAML hook muvaffaqiyatli yashirgan
+    // ikonka/soat/wifi'ni ham ko'rinmas qilib qo'yadi. Asosiy XAML
+    // hook o'zi yetarli ishlagani uchun (log shuni tasdiqlaydi) bu
+    // zaxira usul olib tashlandi.
 
     HANDLE hProc = OpenProcess(PROCESS_ALL_ACCESS, FALSE, targetPid);
     if (!hProc)
