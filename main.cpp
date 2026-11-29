@@ -49,6 +49,7 @@
 #include <vector>
 #include <algorithm>
 #include <fstream>
+#include <cmath>
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "ole32.lib")
@@ -475,6 +476,248 @@ void MakeTaskbarTransparentFallback()
     LogMsg(L"Fallback: SetWindowCompositionAttribute TRANSPARENT qo'llanildi");
 }
 
+// ============================================================
+// MUZ OYNA (FROST GLASS) EFFEKTI
+// ============================================================
+// G'oya: shaffof qilingan taskbar fon joyini statik rasm bilan
+// to'ldirmaymiz. Buning o'rniga:
+//   1) Ekranning aynan taskbar turgan joyidagi piksellarni
+//      real vaqtda o'qib olamiz (BitBlt orqali capture)
+//   2) 3 bosqichli box-blur bilan Gaussian'ga o'xshash xira qilamiz
+//      (frost/muzlagan ko'rinish)
+//   3) Har bir pikselni sinus funksiyalar asosida biroz "bukib"
+//      (refraction/lens distortion) chinakam muz/shisha orqali
+//      qarashdek optik buzilish hosil qilamiz
+//   4) Ustiga oq-ko'kish muz rangini, harakatlanuvchi yaltiroq
+//      chiziqni (sheen) va mayda muz zarralarini qo'shamiz
+//   5) Natijani alohida, taskbar ostidagi "layered window"ga
+//      ~15 FPS bilan qayta chizib turamiz (animatsiyali oqim)
+// Bu qatlam WS_EX_TRANSPARENT bilan yaratiladi - sichqoncha
+// kliklari uning ostidan/ustidan to'g'ridan-to'g'ri o'tib, haqiqiy
+// taskbar tugmalariga tegadi (effekt faqat vizual).
+// ============================================================
+
+static HINSTANCE g_hInstance = nullptr;
+static HWND g_hGlassOverlay = nullptr;
+static const UINT_PTR GLASS_TIMER_ID = 1;
+static float g_glassPhase = 0.0f;
+
+RECT GetPrimaryTaskbarRect()
+{
+    RECT r = {};
+    HWND tb = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (tb) GetWindowRect(tb, &r);
+    return r;
+}
+
+// Bitta o'q bo'yicha (gorizontal yoki vertikal) sliding-window box
+// blur - radius qancha katta bo'lsa ham tezlik O(w*h) bo'lib qoladi,
+// shu bois taskbar kengligida ham real vaqtda ishlayveradi.
+void BoxBlurPass(const BYTE* src, BYTE* dst, int w, int h, int radius, bool horizontal)
+{
+    const int stride = w * 4;
+    const int count = radius * 2 + 1;
+
+    if (horizontal)
+    {
+        for (int y = 0; y < h; y++)
+        {
+            const BYTE* row = src + (size_t)y * stride;
+            BYTE* outRow = dst + (size_t)y * stride;
+            long sumB = 0, sumG = 0, sumR = 0, sumA = 0;
+            for (int x = -radius; x <= radius; x++)
+            {
+                int xx = x < 0 ? 0 : (x >= w ? w - 1 : x);
+                const BYTE* p = row + xx * 4;
+                sumB += p[0]; sumG += p[1]; sumR += p[2]; sumA += p[3];
+            }
+            for (int x = 0; x < w; x++)
+            {
+                BYTE* o = outRow + x * 4;
+                o[0] = (BYTE)(sumB / count); o[1] = (BYTE)(sumG / count);
+                o[2] = (BYTE)(sumR / count); o[3] = (BYTE)(sumA / count);
+
+                int xOut = x - radius; xOut = xOut < 0 ? 0 : xOut;
+                int xIn = x + radius + 1; xIn = xIn >= w ? w - 1 : xIn;
+                const BYTE* pOut = row + xOut * 4;
+                const BYTE* pIn = row + xIn * 4;
+                sumB += pIn[0] - pOut[0]; sumG += pIn[1] - pOut[1];
+                sumR += pIn[2] - pOut[2]; sumA += pIn[3] - pOut[3];
+            }
+        }
+    }
+    else
+    {
+        for (int x = 0; x < w; x++)
+        {
+            long sumB = 0, sumG = 0, sumR = 0, sumA = 0;
+            for (int y = -radius; y <= radius; y++)
+            {
+                int yy = y < 0 ? 0 : (y >= h ? h - 1 : y);
+                const BYTE* p = src + (size_t)yy * stride + x * 4;
+                sumB += p[0]; sumG += p[1]; sumR += p[2]; sumA += p[3];
+            }
+            for (int y = 0; y < h; y++)
+            {
+                BYTE* o = dst + (size_t)y * stride + x * 4;
+                o[0] = (BYTE)(sumB / count); o[1] = (BYTE)(sumG / count);
+                o[2] = (BYTE)(sumR / count); o[3] = (BYTE)(sumA / count);
+
+                int yOut = y - radius; yOut = yOut < 0 ? 0 : yOut;
+                int yIn = y + radius + 1; yIn = yIn >= h ? h - 1 : yIn;
+                const BYTE* pOut = src + (size_t)yOut * stride + x * 4;
+                const BYTE* pIn = src + (size_t)yIn * stride + x * 4;
+                sumB += pIn[0] - pOut[0]; sumG += pIn[1] - pOut[1];
+                sumR += pIn[2] - pOut[2]; sumA += pIn[3] - pOut[3];
+            }
+        }
+    }
+}
+
+void RenderGlassOverlay()
+{
+    if (!g_hGlassOverlay) return;
+    RECT rect = GetPrimaryTaskbarRect();
+    int w = rect.right - rect.left;
+    int h = rect.bottom - rect.top;
+    if (w <= 0 || h <= 0) return;
+
+    HDC screenDC = GetDC(nullptr);
+    HDC memDC = CreateCompatibleDC(screenDC);
+
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h; // top-down DIB
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* pBits = nullptr;
+    HBITMAP hBmp = CreateDIBSection(memDC, &bmi, DIB_RGB_COLORS, &pBits, nullptr, 0);
+    if (!hBmp) { DeleteDC(memDC); ReleaseDC(nullptr, screenDC); return; }
+    HGDIOBJ oldBmp = SelectObject(memDC, hBmp);
+
+    // 1) Taskbar ortidagi ekran qismini capture qilamiz
+    BitBlt(memDC, 0, 0, w, h, screenDC, rect.left, rect.top, SRCCOPY);
+
+    std::vector<BYTE> buf((BYTE*)pBits, (BYTE*)pBits + (size_t)w * h * 4);
+    std::vector<BYTE> tmp(buf.size());
+
+    // 2) 3 bosqichli box-blur (Gaussian'ga yaqinlashtiradi) - "frost"
+    const int radius = 6;
+    BoxBlurPass(buf.data(), tmp.data(), w, h, radius, true);
+    BoxBlurPass(tmp.data(), buf.data(), w, h, radius, false);
+    BoxBlurPass(buf.data(), tmp.data(), w, h, radius, true);
+    BoxBlurPass(tmp.data(), buf.data(), w, h, radius, false);
+
+    // 3)+4) Refraction distortion + muz rangi + sheen + zarralar
+    g_glassPhase += 0.035f;
+    for (int y = 0; y < h; y++)
+    {
+        for (int x = 0; x < w; x++)
+        {
+            float dx = sinf(y * 0.12f + g_glassPhase) * 2.2f;
+            float dy = sinf(x * 0.10f + g_glassPhase * 0.6f) * 1.3f;
+            int sx = x + (int)dx; sx = sx < 0 ? 0 : (sx >= w ? w - 1 : sx);
+            int sy = y + (int)dy; sy = sy < 0 ? 0 : (sy >= h ? h - 1 : sy);
+            const BYTE* src = buf.data() + ((size_t)sy * w + sx) * 4;
+            BYTE* dstp = (BYTE*)pBits + ((size_t)y * w + x) * 4;
+
+            float b = src[0], g = src[1], r = src[2];
+
+            // muzga xos sovuq oq-ko'k ton
+            b = b * 0.90f + 255.0f * 0.14f;
+            g = g * 0.93f + 255.0f * 0.09f;
+            r = r * 0.95f + 255.0f * 0.05f;
+
+            // diagonal harakatlanuvchi yaltiroq chiziq (shisha yaltirog'i)
+            float band = sinf((x - y * 0.4f) * 0.015f + g_glassPhase * 1.5f);
+            if (band > 0.85f)
+            {
+                float sheen = (band - 0.85f) / 0.15f * 45.0f;
+                b += sheen; g += sheen; r += sheen;
+            }
+
+            // mayda, barqaror joylashgan muz zarralari (frost speckle)
+            unsigned int hsh = (unsigned)(x * 374761393 + y * 668265263);
+            hsh = (hsh ^ (hsh >> 13)) * 1274126177u;
+            hsh ^= (hsh >> 16);
+            if ((hsh % 2000u) == 0u) { b += 60.0f; g += 60.0f; r += 60.0f; }
+
+            dstp[0] = (BYTE)(b < 0 ? 0 : (b > 255 ? 255 : b));
+            dstp[1] = (BYTE)(g < 0 ? 0 : (g > 255 ? 255 : g));
+            dstp[2] = (BYTE)(r < 0 ? 0 : (r > 255 ? 255 : r));
+            dstp[3] = 255;
+        }
+    }
+
+    // 5) Natijani taskbar ustidagi joyga (aslida ostidagi qatlamga) chizamiz
+    POINT ptSrc = { 0, 0 };
+    POINT ptDst = { rect.left, rect.top };
+    SIZE size = { w, h };
+    BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    UpdateLayeredWindow(g_hGlassOverlay, screenDC, &ptDst, &size, memDC, &ptSrc, 0, &blend, ULW_ALPHA);
+
+    SelectObject(memDC, oldBmp);
+    DeleteObject(hBmp);
+    DeleteDC(memDC);
+    ReleaseDC(nullptr, screenDC);
+}
+
+LRESULT CALLBACK GlassOverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    if (msg == WM_TIMER) { RenderGlassOverlay(); return 0; }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void CreateGlassOverlay()
+{
+    if (g_hGlassOverlay) return; // allaqachon ishga tushirilgan
+
+    static bool classRegistered = false;
+    if (!classRegistered)
+    {
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = GlassOverlayProc;
+        wc.hInstance = g_hInstance;
+        wc.lpszClassName = L"GlassFrostOverlay";
+        RegisterClassW(&wc);
+        classRegistered = true;
+    }
+
+    RECT rect = GetPrimaryTaskbarRect();
+    if (rect.right <= rect.left) return; // taskbar topilmadi
+
+    g_hGlassOverlay = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        L"GlassFrostOverlay", L"", WS_POPUP,
+        rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+        nullptr, nullptr, g_hInstance, nullptr);
+    if (!g_hGlassOverlay) return;
+
+    // Qatlamni Shell_TrayWnd'ning DARHOL OSTIGA qo'yamiz - shunda
+    // taskbar ikonkalari/tugmalari har doim uning ustida ko'rinadi,
+    // faqat shaffof bo'lgan fon joylardangina muz effekti ko'rinadi.
+    HWND tb = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (tb) SetWindowPos(g_hGlassOverlay, tb, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+    ShowWindow(g_hGlassOverlay, SW_SHOWNOACTIVATE);
+    SetTimer(g_hGlassOverlay, GLASS_TIMER_ID, 66, nullptr); // ~15 FPS
+    RenderGlassOverlay();
+    LogMsg(L"Glass overlay yaratildi va ishga tushdi.");
+}
+
+void DestroyGlassOverlay()
+{
+    if (g_hGlassOverlay)
+    {
+        KillTimer(g_hGlassOverlay, GLASS_TIMER_ID);
+        DestroyWindow(g_hGlassOverlay);
+        g_hGlassOverlay = nullptr;
+    }
+}
+
 // Diagnostika: explorer.exe (boshqa process) ichidagi "Xaml" nomli
 // modullarni, DLL hali inject qilinmasdan turib, EXE tomonidan
 // oldindan tekshirib ko'rish (xatoni ertaroq aniqlash uchun).
@@ -571,11 +814,16 @@ void ApplyZeroOpacity()
     VirtualFreeEx(hProc, remoteMem, 0, MEM_RELEASE);
     CloseHandle(hProc);
 
+    // XAML fon elementlari yashirilgandan so'ng, aynan o'sha shaffof
+    // joyga muz-oyna (frost glass) effektini chiza boshlaymiz.
+    CreateGlassOverlay();
+
     MessageBoxW(nullptr, L"Hook yuborildi!\nLog: C:\\Users\\Public\\glass_log.txt\n\nBir necha soniyadan keyin log faylni oching - u yerda qaysi modul/connection ishlagani (yoki hech qaysisi ishlamagani) yozilgan bo'ladi.", L"GlassTaskbar", MB_OK | MB_ICONINFORMATION);
 }
 
 void RestartExplorer()
 {
+    DestroyGlassOverlay();
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi = {};
     wchar_t cmdKill[] = L"taskkill.exe /f /im explorer.exe";
@@ -613,6 +861,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow)
 {
+    g_hInstance = hInstance;
     WNDCLASSW wc = {};
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInstance;
