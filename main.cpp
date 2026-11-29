@@ -1,16 +1,21 @@
 // ============================================================
-// GlassTaskbar - TO'LIQ ISHLAYDIGAN main.cpp
+// GlassTaskbar - TO'LIQ ISHLAYDIGAN main.cpp (yagona fayl)
 // Windows 11 Taskbar orqa fonini olib tashlash
 // ============================================================
-// QANDAY BUILD QILINADI (Visual Studio):
-//  1) Bitta fayldan 2 ta loyiha qilasan:
-//     a) GlassHook.dll -> DLL loyiha, Preprocessor ga GLASS_HOOK_DLL qo'sh
-//     b) GlassTaskbar.exe -> EXE loyiha, hech narsa qo'shmasdan
-//  2) Ikkalasini ham x64 / Release da build qil
-//     x86 bo'lsa 64-bit explorer.exe ga inject bo'lmaydi!
-//  3) GlassHook.dll va GlassTaskbar.exe ni BITTA papkaga qo'y
-//  4) GlassTaskbar.exe ni Admin sifatida ishga tushir
-//     va "Yoqish" tugmasini bos
+// QANDAY BUILD QILINADI:
+//  Bitta main.cpp dan 2 xil output chiqadi (preprocessor bilan):
+//   a) GlassHook.dll -> /DGLASS_HOOK_DLL /LD bilan compile qil
+//   b) GlassTaskbar.exe -> hech narsa qo'shmasdan compile qil
+//  (build.yml ichida aynan shu tarzda ikkalasi ham main.cpp dan quriladi)
+//
+//  Visual Studio'da qo'lda qilsang:
+//   1) GlassHook.dll -> DLL loyiha, Preprocessor ga GLASS_HOOK_DLL qo'sh
+//   2) GlassTaskbar.exe -> EXE loyiha, hech narsa qo'shmasdan
+//   3) Ikkalasini ham x64 / Release da build qil
+//      (x86 bo'lsa 64-bit explorer.exe ga inject bo'lmaydi!)
+//   4) GlassHook.dll va GlassTaskbar.exe ni BITTA papkaga qo'y
+//   5) GlassTaskbar.exe ni Admin sifatida ishga tushir
+//      va "Yoqish" tugmasini bos
 //
 // QANDAY ISHLAYDI:
 //  EXE -> GlassHook.dll ni explorer.exe ga inject qiladi
@@ -18,6 +23,16 @@
 //         Visibility=Collapsed + Fill=Transparent qiladi
 //       + SetWindowCompositionAttribute orqali taskbar'ni
 //         shaffof qiladi (fallback)
+//
+// DIAGNOSTIKA (yangi):
+//  Ishlamasa, C:\Users\Public\glass_log.txt ni oching va menga
+//  tashlang - u yerda:
+//   - explorer.exe ichidagi barcha "Xaml" nomli modullar ro'yxati
+//   - har bir connection-string urinishi va uning HRESULT natijasi
+//   - XAML tree'dan topilgan/ YOKI topilmagan elementlar ro'yxati
+//  shular yozilgan bo'ladi - shu orqali aniq nima ishlamayotganini
+//  topish mumkin.
+//
 // LOG: C:\Users\Public\glass_log.txt
 // ============================================================
 #define UNICODE
@@ -28,7 +43,10 @@
 #include <oleauto.h>
 #include <xamlom.h>
 #include <inspectable.h>
+#include <tlhelp32.h>
 #include <string>
+#include <vector>
+#include <algorithm>
 #include <fstream>
 
 #pragma comment(lib, "user32.lib")
@@ -44,10 +62,52 @@ void LogMsg(const std::wstring& msg)
 
 static const CLSID CLSID_GlassHook = { 0x361c3466, 0x8573, 0x4e2a, { 0xb1, 0xb2, 0x9d, 0x1c, 0x7f, 0x4d, 0x8a, 0x11 } };
 
+// Ikkala tomonda ham kerak bo'ladigan: bitta string ichida (case-insensitive)
+// qidiruv - module nomlarini filtrlash uchun.
+static bool ContainsNoCase(const std::wstring& haystack, const std::wstring& needle)
+{
+    auto it = std::search(
+        haystack.begin(), haystack.end(),
+        needle.begin(), needle.end(),
+        [](wchar_t a, wchar_t b) { return towlower(a) == towlower(b); });
+    return it != haystack.end();
+}
+
 #ifdef GLASS_HOOK_DLL
 // ============================================================
 // DLL QISMI - explorer.exe ichida ishlaydi
 // ============================================================
+
+// explorer.exe (joriy process) ichida yuklangan, nomida "Xaml" so'zi
+// bor barcha modullarni topadi. Bu qattiq kodlangan ikkita nomga
+// (Windows.UI.Xaml.dll / Microsoft.UI.Xaml.dll) tayanishdan ko'ra
+// ishonchliroq, chunki Windows versiyasiga qarab module nomi
+// farq qilishi mumkin.
+std::vector<std::wstring> FindLoadedXamlModules()
+{
+    std::vector<std::wstring> result;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+    if (snap == INVALID_HANDLE_VALUE)
+    {
+        LogMsg(L"CreateToolhelp32Snapshot failed, GLE=" + std::to_wstring(GetLastError()));
+        return result;
+    }
+
+    MODULEENTRY32W me = { sizeof(me) };
+    if (Module32FirstW(snap, &me))
+    {
+        do
+        {
+            std::wstring name = me.szModule;
+            if (ContainsNoCase(name, L"xaml"))
+            {
+                result.push_back(name);
+            }
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+    return result;
+}
 
 bool TrySetProperty(IVisualTreeService3* service, InstanceHandle elem, const wchar_t* propName, const wchar_t* typeName, const wchar_t* valueStr)
 {
@@ -113,6 +173,7 @@ struct VisualTreeTracker : IVisualTreeServiceCallback2
 {
     LONG m_ref = 1;
     IVisualTreeService3* m_service = nullptr;
+    int m_matchCount = 0;
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
     {
@@ -153,7 +214,8 @@ struct VisualTreeTracker : IVisualTreeServiceCallback2
                 name == L"TaskbarBackgroundControl" ||
                 name.find(L"Background") != std::wstring::npos)
             {
-                LogMsg(L"Elem: Name=[" + name + L"] Type=[" + type + L"]");
+                m_matchCount++;
+                LogMsg(L"Elem: Name=[" + name + L"] Type=[" + type + L"] (jami topilgan: " + std::to_wstring(m_matchCount) + L")");
                 HideBackgroundElement(m_service, element.Handle, name);
             }
         }
@@ -255,7 +317,6 @@ struct HookFactory : IClassFactory
 };
 
 // MUHIM: dllexport bo'lmasa XAML Diagnostics bu funksiyani topa olmaydi!
-// Eski kodda shu xato bor edi.
 extern "C" __declspec(dllexport) HRESULT __stdcall DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv)
 {
     LogMsg(L"DllGetClassObject called!");
@@ -288,29 +349,55 @@ void StartXamlHookInExplorer()
 
     using pfnInit = HRESULT(WINAPI*)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, CLSID, LPCWSTR);
 
-    // Windows 11 taskbar - Windows.UI.Xaml.dll
-    HMODULE wux = GetModuleHandleW(L"Windows.UI.Xaml.dll");
-    LogMsg(L"Windows.UI.Xaml.dll=" + std::to_wstring((uintptr_t)wux));
-    if (wux)
+    // Diagnostika: "Xaml" so'zi bor barcha yuklangan modullarni logga yoz.
+    // Windows versiyasiga qarab bu Windows.UI.Xaml.dll yoki
+    // Microsoft.UI.Xaml.dll dan boshqa nom bo'lishi ham mumkin -
+    // shu bois ikkitasiga qattiq tayanish o'rniga hammasini sinaymiz.
+    std::vector<std::wstring> xamlModules = FindLoadedXamlModules();
+    LogMsg(L"Topilgan 'xaml' modullar soni: " + std::to_wstring(xamlModules.size()));
+    for (auto& m : xamlModules) LogMsg(L"  modul: " + m);
+
+    // Har xil Windows versiyalarida ishlatilgan connection-string
+    // variantlari. Birinchi muvaffaqiyatli bo'lgani ishlatiladi.
+    const wchar_t* connectionNames[] = {
+        L"VisualDiagConnection2",
+        L"VisualDiagConnection1",
+        L"VisualDiagConnection3",
+        L"VisualDiagConnection8.0"
+    };
+
+    bool anySucceeded = false;
+    for (auto& modName : xamlModules)
     {
-        auto initFunc = (pfnInit)GetProcAddress(wux, "InitializeXamlDiagnosticsEx");
-        if (initFunc)
+        HMODULE hXaml = GetModuleHandleW(modName.c_str());
+        if (!hXaml)
         {
-            HRESULT hr = initFunc(L"VisualDiagConnection2", GetCurrentProcessId(), L"", modPath, CLSID_GlassHook, L"");
-            LogMsg(L"WUX Initialize HR=" + std::to_wstring(hr));
+            LogMsg(L"  !! GetModuleHandle muvaffaqiyatsiz: " + modName);
+            continue;
         }
+        auto initFunc = (pfnInit)GetProcAddress(hXaml, "InitializeXamlDiagnosticsEx");
+        if (!initFunc)
+        {
+            LogMsg(L"  !! InitializeXamlDiagnosticsEx topilmadi: " + modName);
+            continue;
+        }
+        for (auto connName : connectionNames)
+        {
+            HRESULT hr = initFunc(connName, GetCurrentProcessId(), L"", modPath, CLSID_GlassHook, L"");
+            LogMsg(L"  Urinish: modul=[" + modName + L"] conn=[" + connName + L"] HR=" + std::to_wstring(hr));
+            if (SUCCEEDED(hr))
+            {
+                anySucceeded = true;
+                break;
+            }
+        }
+        if (anySucceeded) break;
     }
 
-    // WinUI 3 fallback
-    HMODULE mux = GetModuleHandleW(L"Microsoft.UI.Xaml.dll");
-    if (mux)
+    if (!anySucceeded)
     {
-        auto initFunc = (pfnInit)GetProcAddress(mux, "InitializeXamlDiagnosticsEx");
-        if (initFunc)
-        {
-            HRESULT hr = initFunc(L"VisualDiagConnection1", GetCurrentProcessId(), L"", modPath, CLSID_GlassHook, L"");
-            LogMsg(L"MUX Initialize HR=" + std::to_wstring(hr));
-        }
+        LogMsg(L"OGOHLANTIRISH: Hech qaysi modul/connection kombinatsiyasi ishlamadi. "
+               L"Bu Windows build'ida XAML Diagnostics ulanish usuli o'zgargan bo'lishi mumkin.");
     }
 
     // Thread o'lmasligi kerak, COM tirik turadi
@@ -374,6 +461,35 @@ void MakeTaskbarTransparentFallback()
     LogMsg(L"Fallback: SetWindowCompositionAttribute TRANSPARENT qo'llanildi");
 }
 
+// Diagnostika: explorer.exe (boshqa process) ichidagi "Xaml" nomli
+// modullarni, DLL hali inject qilinmasdan turib, EXE tomonidan
+// oldindan tekshirib ko'rish (xatoni ertaroq aniqlash uchun).
+void LogRemoteXamlModules(DWORD pid)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snap == INVALID_HANDLE_VALUE)
+    {
+        LogMsg(L"[EXE] explorer modullarini ko'rishda xato, GLE=" + std::to_wstring(GetLastError()));
+        return;
+    }
+    MODULEENTRY32W me = { sizeof(me) };
+    int count = 0;
+    if (Module32FirstW(snap, &me))
+    {
+        do
+        {
+            std::wstring name = me.szModule;
+            if (ContainsNoCase(name, L"xaml"))
+            {
+                LogMsg(L"[EXE] explorer'da topilgan xaml modul: " + name);
+                count++;
+            }
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+    LogMsg(L"[EXE] jami topilgan xaml modullar: " + std::to_wstring(count));
+}
+
 void ApplyZeroOpacity()
 {
     DeleteFileW(L"C:\\Users\\Public\\glass_log.txt");
@@ -406,6 +522,7 @@ void ApplyZeroOpacity()
         return;
     }
 
+    LogRemoteXamlModules(targetPid);
     MakeTaskbarTransparentFallback();
 
     HANDLE hProc = OpenProcess(PROCESS_ALL_ACCESS, FALSE, targetPid);
@@ -433,7 +550,7 @@ void ApplyZeroOpacity()
     VirtualFreeEx(hProc, remoteMem, 0, MEM_RELEASE);
     CloseHandle(hProc);
 
-    MessageBoxW(nullptr, L"Hook yuborildi!\nLog: C:\\Users\\Public\\glass_log.txt", L"GlassTaskbar", MB_OK | MB_ICONINFORMATION);
+    MessageBoxW(nullptr, L"Hook yuborildi!\nLog: C:\\Users\\Public\\glass_log.txt\n\nBir necha soniyadan keyin log faylni oching - u yerda qaysi modul/connection ishlagani (yoki hech qaysisi ishlamagani) yozilgan bo'ladi.", L"GlassTaskbar", MB_OK | MB_ICONINFORMATION);
 }
 
 void RestartExplorer()
