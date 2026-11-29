@@ -604,46 +604,72 @@ void RenderGlassOverlay()
     std::vector<BYTE> buf((BYTE*)pBits, (BYTE*)pBits + (size_t)w * h * 4);
     std::vector<BYTE> tmp(buf.size());
 
-    // 2) 3 bosqichli box-blur (Gaussian'ga yaqinlashtiradi) - "frost"
-    const int radius = 6;
+    // 2) Kuchliroq box-blur - asl tasvirni yaxshi "frostlab" yuboradi
+    //    (muz orqali hech narsa aniq ko'rinmasligi kerak)
+    const int radius = 9;
     BoxBlurPass(buf.data(), tmp.data(), w, h, radius, true);
     BoxBlurPass(tmp.data(), buf.data(), w, h, radius, false);
     BoxBlurPass(buf.data(), tmp.data(), w, h, radius, true);
     BoxBlurPass(tmp.data(), buf.data(), w, h, radius, false);
 
-    // 3)+4) Refraction distortion + muz rangi + sheen + zarralar
-    g_glassPhase += 0.035f;
+    // 3)+4) MUZ QIRRALARI (facet) orqali distorsiya + sovuq ton + zarralar.
+    // Haqiqiy muz/buzilgan shisha silliq to'lqin emas - har bir mayda
+    // qirra boshqa burchakda yorug'likni sindiradi. Shu uchun ekranni
+    // kichik "cell" (qirra)larga bo'lib, har bir qirra ichida BARQAROR
+    // (lekin bir-biridan farqli) tasodifiy siljish bilan sample olamiz -
+    // natija silliq blur emas, g'adir-budir, mozaikasimon "frost" bo'ladi.
+    g_glassPhase += 0.015f;
+    const int cell = 9; // qirra o'lchami (piksel) - kichikroq=mayinroq muz
     for (int y = 0; y < h; y++)
     {
+        int cy = y / cell;
         for (int x = 0; x < w; x++)
         {
-            float dx = sinf(y * 0.12f + g_glassPhase) * 2.2f;
-            float dy = sinf(x * 0.10f + g_glassPhase * 0.6f) * 1.3f;
+            int cx = x / cell;
+
+            // har bir qirra uchun barqaror tasodifiy yo'nalish (hash)
+            unsigned int ch = (unsigned)(cx * 92837111u + cy * 689287499u);
+            ch = (ch ^ (ch >> 15)) * 2246822519u;
+            ch ^= (ch >> 13);
+            float rx = ((ch & 0xFFFFu) / 65535.0f) * 2.0f - 1.0f;
+            float ry = (((ch >> 16) & 0xFFFFu) / 65535.0f) * 2.0f - 1.0f;
+
+            // sekin "muzning o'zi harakatlanayotgandek" mikro-animatsiya
+            float dx = rx * 8.0f + sinf(g_glassPhase + cx * 0.4f) * 1.2f;
+            float dy = ry * 8.0f + cosf(g_glassPhase + cy * 0.4f) * 1.2f;
+
             int sx = x + (int)dx; sx = sx < 0 ? 0 : (sx >= w ? w - 1 : sx);
             int sy = y + (int)dy; sy = sy < 0 ? 0 : (sy >= h ? h - 1 : sy);
             const BYTE* src = buf.data() + ((size_t)sy * w + sx) * 4;
             BYTE* dstp = (BYTE*)pBits + ((size_t)y * w + x) * 4;
 
-            float b = src[0], g = src[1], r = src[2];
+            // rangni deyarli monoxromga yaqinlashtirib, keyin kuchli
+            // sovuq oq-ko'k ton bilan aralashtiramiz (haqiqiy muz rangsiz
+            // bo'lmaydi - u deyarli oq-ko'k va ozgina shaffof bo'ladi)
+            float lum = (src[0] * 0.3f + src[1] * 0.59f + src[2] * 0.11f);
+            float b = src[0] * 0.35f + lum * 0.25f + 255.0f * 0.40f;
+            float g = src[1] * 0.40f + lum * 0.25f + 255.0f * 0.35f;
+            float r = src[2] * 0.45f + lum * 0.25f + 255.0f * 0.28f;
 
-            // muzga xos sovuq oq-ko'k ton
-            b = b * 0.90f + 255.0f * 0.14f;
-            g = g * 0.93f + 255.0f * 0.09f;
-            r = r * 0.95f + 255.0f * 0.05f;
+            // qirra chegarasi - muz yuzasidagi nozik "yoriq/qirra"
+            // chizig'ini ko'rsatadi, aynan shu narsa "shunchaki blur"
+            // emas, "muz" ekanini ko'zga tashlaydi
+            bool edge = (x % cell == 0) || (y % cell == 0);
+            if (edge) { b += 22.0f; g += 22.0f; r += 22.0f; }
 
-            // diagonal harakatlanuvchi yaltiroq chiziq (shisha yaltirog'i)
-            float band = sinf((x - y * 0.4f) * 0.015f + g_glassPhase * 1.5f);
-            if (band > 0.85f)
+            // diagonal, sekin harakatlanuvchi yaltiroq chiziq (muz ustidagi yorug'lik)
+            float band = sinf((x - y * 0.4f) * 0.02f + g_glassPhase * 2.0f);
+            if (band > 0.88f)
             {
-                float sheen = (band - 0.85f) / 0.15f * 45.0f;
+                float sheen = (band - 0.88f) / 0.12f * 35.0f;
                 b += sheen; g += sheen; r += sheen;
             }
 
-            // mayda, barqaror joylashgan muz zarralari (frost speckle)
-            unsigned int hsh = (unsigned)(x * 374761393 + y * 668265263);
+            // yirikroq va yorqinroq muz zarralari (frost speckle)
+            unsigned int hsh = (unsigned)(x * 374761393u + y * 668265263u);
             hsh = (hsh ^ (hsh >> 13)) * 1274126177u;
             hsh ^= (hsh >> 16);
-            if ((hsh % 2000u) == 0u) { b += 60.0f; g += 60.0f; r += 60.0f; }
+            if ((hsh % 900u) == 0u) { b += 70.0f; g += 70.0f; r += 70.0f; }
 
             dstp[0] = (BYTE)(b < 0 ? 0 : (b > 255 ? 255 : b));
             dstp[1] = (BYTE)(g < 0 ? 0 : (g > 255 ? 255 : g));
