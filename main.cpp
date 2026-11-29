@@ -35,8 +35,9 @@
 //
 // LOG: C:\Users\Public\glass_log.txt
 // ============================================================
-#define UNICODE
-#define _UNICODE
+// UNICODE / _UNICODE build.yml/komandadan /DUNICODE /D_UNICODE orqali
+// beriladi - shu bois bu yerda qayta #define qilinmaydi (aks holda
+// "macro redefinition" warning chiqadi).
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
@@ -200,7 +201,9 @@ struct VisualTreeTracker : IVisualTreeServiceCallback2
 
     HRESULT STDMETHODCALLTYPE OnVisualTreeChange(ParentChildRelation relation, VisualElement element, VisualMutationType mutationType) override
     {
-        if ((mutationType == Add || mutationType == Replace) && element.Handle != 0 && m_service)
+        // VisualMutationType faqat Add va Remove qiymatlariga ega
+        // ("Replace" degan a'zo yo'q - shu C2065 xatosining sababi edi).
+        if (mutationType == Add && element.Handle != 0 && m_service)
         {
             std::wstring name = element.Name ? element.Name : L"";
             std::wstring type = element.Type ? element.Type : L"";
@@ -316,8 +319,13 @@ struct HookFactory : IClassFactory
     HRESULT STDMETHODCALLTYPE LockServer(BOOL) override { return S_OK; }
 };
 
-// MUHIM: dllexport bo'lmasa XAML Diagnostics bu funksiyani topa olmaydi!
-extern "C" __declspec(dllexport) HRESULT __stdcall DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv)
+// MUHIM: combaseapi.h (windows.h orqali) bu ikki funksiyani allaqachon
+// STDAPI (= extern "C" HRESULT __stdcall, dllexport'siz) sifatida e'lon
+// qilgan. Agar shu yerda yana qo'lda "__declspec(dllexport)" bilan
+// e'lon qilsak, "redefinition; different linkage" (C2375) xatosi
+// chiqadi. Shuning uchun aynan shu SDK makrosi - STDAPI - ishlatiladi,
+// export esa GlassHook.def fayli orqali (linker /DEF: bilan) qilinadi.
+STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv)
 {
     LogMsg(L"DllGetClassObject called!");
     if (rclsid == CLSID_GlassHook)
@@ -330,7 +338,7 @@ extern "C" __declspec(dllexport) HRESULT __stdcall DllGetClassObject(REFCLSID rc
     return CLASS_E_CLASSNOTAVAILABLE;
 }
 
-extern "C" __declspec(dllexport) HRESULT __stdcall DllCanUnloadNow()
+STDAPI DllCanUnloadNow()
 {
     return S_FALSE;
 }

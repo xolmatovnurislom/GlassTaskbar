@@ -1,0 +1,4 @@
+LIBRARY GlassHook
+EXPORTS
+    DllGetClassObject   PRIVATE
+    DllCanUnloadNow     PRIVATE
