@@ -604,72 +604,74 @@ void RenderGlassOverlay()
     std::vector<BYTE> buf((BYTE*)pBits, (BYTE*)pBits + (size_t)w * h * 4);
     std::vector<BYTE> tmp(buf.size());
 
-    // 2) Kuchliroq box-blur - asl tasvirni yaxshi "frostlab" yuboradi
-    //    (muz orqali hech narsa aniq ko'rinmasligi kerak)
-    const int radius = 9;
-    BoxBlurPass(buf.data(), tmp.data(), w, h, radius, true);
-    BoxBlurPass(tmp.data(), buf.data(), w, h, radius, false);
+    // 2) Juda yengil blur - MUHIM: haqiqiy tiniq muz (reference rasmlar)
+    //    deyarli shaffof, orqa fon yaxshi ko'rinib turadi. Oldingi
+    //    versiyada kuchli blur + oq ton muzni "frostlangan hammom
+    //    shishasi"ga o'xshatib qo'ygan edi - bu xato edi.
+    const int radius = 2;
     BoxBlurPass(buf.data(), tmp.data(), w, h, radius, true);
     BoxBlurPass(tmp.data(), buf.data(), w, h, radius, false);
 
-    // 3)+4) MUZ QIRRALARI (facet) orqali distorsiya + sovuq ton + zarralar.
-    // Haqiqiy muz/buzilgan shisha silliq to'lqin emas - har bir mayda
-    // qirra boshqa burchakda yorug'likni sindiradi. Shu uchun ekranni
-    // kichik "cell" (qirra)larga bo'lib, har bir qirra ichida BARQAROR
-    // (lekin bir-biridan farqli) tasodifiy siljish bilan sample olamiz -
-    // natija silliq blur emas, g'adir-budir, mozaikasimon "frost" bo'ladi.
-    g_glassPhase += 0.015f;
-    const int cell = 9; // qirra o'lchami (piksel) - kichikroq=mayinroq muz
+    // 3)+4) "QUVURLI/RIFILI SHISHA" (fluted/reeded glass) distorsiyasi -
+    // aynan haqiqiy tiniq muz kublarida ko'rinadigan vertikal, cho'zilgan
+    // to'lqinsimon siniq ko'rinishni beradi. G'oya: ekranni ingichka
+    // VERTIKAL ustunlarga (flute) bo'lamiz; har bir ustun ichida tasvir
+    // linza kabi egiladi (markazda kam, chetlarida ko'proq siljiydi),
+    // ustunlar orasida esa siljish yo'nalishi farq qiladi - xuddi haqiqiy
+    // rifili/muz ustunlaridan qaragandek uzun vertikal chiziqlar hosil
+    // bo'ladi. Fon deyarli to'liq shaffof qoladi, faqat buziladi.
+    g_glassPhase += 0.012f;
+    const int fluteWidth = 16; // har bir "muz ustuni" kengligi (piksel)
     for (int y = 0; y < h; y++)
     {
-        int cy = y / cell;
         for (int x = 0; x < w; x++)
         {
-            int cx = x / cell;
+            int col = x / fluteWidth;
+            int lx = x % fluteWidth;
+            float u = (lx / (float)fluteWidth) * 2.0f - 1.0f; // -1..1, ustun ichidagi joy
 
-            // har bir qirra uchun barqaror tasodifiy yo'nalish (hash)
-            unsigned int ch = (unsigned)(cx * 92837111u + cy * 689287499u);
+            // har bir ustun uchun barqaror, bir-biridan farqli tasodifiy omil
+            unsigned int ch = (unsigned)(col * 2654435761u);
             ch = (ch ^ (ch >> 15)) * 2246822519u;
             ch ^= (ch >> 13);
-            float rx = ((ch & 0xFFFFu) / 65535.0f) * 2.0f - 1.0f;
-            float ry = (((ch >> 16) & 0xFFFFu) / 65535.0f) * 2.0f - 1.0f;
+            float colRand = ((ch & 0xFFFFu) / 65535.0f) * 2.0f - 1.0f;
 
-            // sekin "muzning o'zi harakatlanayotgandek" mikro-animatsiya
-            float dx = rx * 8.0f + sinf(g_glassPhase + cx * 0.4f) * 1.2f;
-            float dy = ry * 8.0f + cosf(g_glassPhase + cy * 0.4f) * 1.2f;
+            // linzasimon egilish: ustun markazida kam, chetida ko'proq
+            // siljiydi (u*u*sign(u) - silliq "barrel" distorsiya)
+            float lensBend = u * fabsf(u) * 7.0f;
+            // sekin, uzun to'lqin bilan vertikal "oqim" animatsiyasi
+            float flow = sinf(y * 0.025f + g_glassPhase + col * 0.8f) * 3.0f;
+
+            float dx = lensBend + colRand * 2.0f + flow;
+            float dy = colRand * 1.5f; // ustunlar bo'ylab mayin vertikal siljish
 
             int sx = x + (int)dx; sx = sx < 0 ? 0 : (sx >= w ? w - 1 : sx);
             int sy = y + (int)dy; sy = sy < 0 ? 0 : (sy >= h ? h - 1 : sy);
             const BYTE* src = buf.data() + ((size_t)sy * w + sx) * 4;
             BYTE* dstp = (BYTE*)pBits + ((size_t)y * w + x) * 4;
 
-            // rangni deyarli monoxromga yaqinlashtirib, keyin kuchli
-            // sovuq oq-ko'k ton bilan aralashtiramiz (haqiqiy muz rangsiz
-            // bo'lmaydi - u deyarli oq-ko'k va ozgina shaffof bo'ladi)
-            float lum = (src[0] * 0.3f + src[1] * 0.59f + src[2] * 0.11f);
-            float b = src[0] * 0.35f + lum * 0.25f + 255.0f * 0.40f;
-            float g = src[1] * 0.40f + lum * 0.25f + 255.0f * 0.35f;
-            float r = src[2] * 0.45f + lum * 0.25f + 255.0f * 0.28f;
+            // rang DEYARLI o'zgarmaydi - faqat juda ozgina sovuq (ko'kroq)
+            // soya qo'shiladi, muz shaffofligini saqlab qolish uchun
+            float b = src[0] * 1.00f + 6.0f;
+            float g = src[1] * 0.99f + 3.0f;
+            float r = src[2] * 0.97f;
 
-            // qirra chegarasi - muz yuzasidagi nozik "yoriq/qirra"
-            // chizig'ini ko'rsatadi, aynan shu narsa "shunchaki blur"
-            // emas, "muz" ekanini ko'zga tashlaydi
-            bool edge = (x % cell == 0) || (y % cell == 0);
-            if (edge) { b += 22.0f; g += 22.0f; r += 22.0f; }
-
-            // diagonal, sekin harakatlanuvchi yaltiroq chiziq (muz ustidagi yorug'lik)
-            float band = sinf((x - y * 0.4f) * 0.02f + g_glassPhase * 2.0f);
-            if (band > 0.88f)
+            // ustun chetlarida (flute qirrasi) nozik qorong'iroq/yorug'roq
+            // chiziq - haqiqiy rifili shisha/muzdagi qirra chizig'ini beradi
+            float edgeFactor = fabsf(u); // 0 markazda, 1 chetda
+            if (edgeFactor > 0.80f)
             {
-                float sheen = (band - 0.88f) / 0.12f * 35.0f;
-                b += sheen; g += sheen; r += sheen;
+                float darken = (edgeFactor - 0.80f) / 0.20f * 18.0f;
+                b -= darken; g -= darken; r -= darken;
             }
 
-            // yirikroq va yorqinroq muz zarralari (frost speckle)
-            unsigned int hsh = (unsigned)(x * 374761393u + y * 668265263u);
-            hsh = (hsh ^ (hsh >> 13)) * 1274126177u;
-            hsh ^= (hsh >> 16);
-            if ((hsh % 900u) == 0u) { b += 70.0f; g += 70.0f; r += 70.0f; }
+            // ba'zi ustunlar - haqiqiy muzdagi kabi yorqin, tiniq
+            // vertikal yaltiroq chiziq (specular highlight)
+            if ((ch % 11u) == 0u && edgeFactor < 0.35f)
+            {
+                float hl = (1.0f - edgeFactor / 0.35f) * 55.0f;
+                b += hl; g += hl; r += hl;
+            }
 
             dstp[0] = (BYTE)(b < 0 ? 0 : (b > 255 ? 255 : b));
             dstp[1] = (BYTE)(g < 0 ? 0 : (g > 255 ? 255 : g));
