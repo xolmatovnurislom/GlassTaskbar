@@ -208,12 +208,18 @@ struct VisualTreeTracker : IVisualTreeServiceCallback2
             std::wstring name = element.Name ? element.Name : L"";
             std::wstring type = element.Type ? element.Type : L"";
 
+            // MUHIM: "TaskbarFrame" va "SystemTrayFrameGrid" BU YERDA
+            // ATAYLAB OLIB TASHLANDI. Ular - butun taskbar va butun
+            // system tray (ikonka/soat/wifi turadigan) konteynerining
+            // O'ZI, fon emas! Ularni Collapsed qilish ichidagi hamma
+            // narsani (ikonkalar, soat, wifi) ham yashirib qo'yadi -
+            // aynan shu avvalgi "hammasi yo'qoldi" muammosining sababi
+            // edi. Endi faqat chinakam fon-dekoratsiya elementlari
+            // nishonga olinadi.
             if (name == L"BackgroundFill" ||
                 name == L"BackgroundStroke" ||
                 name == L"TaskbarBackground" ||
                 name == L"SystemTrayFrameBackground" ||
-                name == L"SystemTrayFrameGrid" ||
-                name == L"TaskbarFrame" ||
                 name == L"TaskbarBackgroundControl" ||
                 name.find(L"Background") != std::wstring::npos)
             {
