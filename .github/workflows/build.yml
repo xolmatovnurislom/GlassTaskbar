@@ -1,8 +1,9 @@
-name: Build GlassTaskbar
+name: Build SnowDesk
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
+  pull_request:
   workflow_dispatch:
 
 jobs:
@@ -13,31 +14,40 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup MSVC
+      # MUHIM: x64. x86 GlassHook.dll 64-bitli explorer.exe ga yuklanmaydi.
+      - name: MSVC x64 muhiti
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: List files
-        shell: cmd
-        run: dir
-
-      - name: Build GlassHook.dll from main.cpp
+      - name: Build SnowDesk.exe
         shell: cmd
         run: |
-          cl /nologo /EHsc /std:c++17 /DUNICODE /D_UNICODE /DGLASS_HOOK_DLL /LD main.cpp /link /DEF:GlassHook.def /OUT:GlassHook.dll user32.lib ole32.lib oleaut32.lib shell32.lib
-          dir
+          mkdir out
+          cl /nologo /O2 /EHsc /std:c++17 /DUNICODE /D_UNICODE /DNOMINMAX ^
+             main.cpp ^
+             /Fo:out\ /Fe:out\SnowDesk.exe ^
+             /link /SUBSYSTEM:WINDOWS
 
-      - name: Build GlassTaskbar.exe from main.cpp
+      - name: Build GlassHook.dll
         shell: cmd
         run: |
-          cl /nologo /EHsc /std:c++17 /DUNICODE /D_UNICODE main.cpp /link /OUT:GlassTaskbar.exe user32.lib gdi32.lib ole32.lib oleaut32.lib shell32.lib
-          dir
+          cl /nologo /O2 /EHsc /std:c++17 /LD /DGLASS_HOOK_DLL /DUNICODE /D_UNICODE ^
+             /Tp taskbar.h ^
+             /Fo:out\GlassHook.obj /Fe:out\GlassHook.dll ^
+             /link
 
-      - name: Upload artifacts
+      - name: Fayllar tekshiruvi
+        shell: pwsh
+        run: |
+          Get-ChildItem out\*.exe, out\*.dll | Format-Table Name, Length
+          if (-not (Test-Path out\SnowDesk.exe))  { throw "SnowDesk.exe yo'q" }
+          if (-not (Test-Path out\GlassHook.dll)) { throw "GlassHook.dll yo'q" }
+
+      - name: Artifact yuklash
         uses: actions/upload-artifact@v4
         with:
-          name: GlassTaskbar-x64
+          name: SnowDesk
           path: |
-            GlassHook.dll
-            GlassTaskbar.exe
+            out/SnowDesk.exe
+            out/GlassHook.dll
